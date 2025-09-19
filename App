@@ -1,0 +1,344 @@
+import React, { useState, useEffect } from "react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Slider } from "@/components/ui/slider";
+import { RotateCw, Sparkles, MessageSquare, BookOpen, BarChart2, Target, FileText, Moon, Sun, Lightbulb } from "lucide-react";
+
+// Belmont colors
+const BELMONT_COLORS = { primary: "#8A1538", secondary: "#00205B", accent: "#6BA539" };
+
+// Utilities
+function useLocalStorage(key, initial) {
+  const [value, setValue] = useState(() => {
+    try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : initial; } catch { return initial; }
+  });
+  useEffect(() => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} }, [key, value]);
+  return [value, setValue];
+}
+function sampleFrom(arr){ return arr[Math.floor(Math.random()*arr.length)]; }
+function isQuestion(t){ return t?.trim().endsWith("?"); }
+
+// MI helpers simplified
+function classifyTalk(text){
+  const t = text.toLowerCase();
+  if (t.includes("i will") || t.includes("ready") || t.includes("start")) return { type:"change", code:"C" };
+  if (t.includes("but") || t.includes("not now") || t.includes("later")) return { type:"sustain", code:null };
+  return { type:"neutral", code:null };
+}
+function detectOARS(text){
+  const lower = text.toLowerCase();
+  if (["what","how","where","when","who"].some(w=> lower.startsWith(w))) return "O";
+  if (lower.includes("you ") || lower.includes("sounds like")) return "R";
+  if (lower.startsWith("let me summarize")) return "S";
+  if (lower.includes("good job") || lower.includes("i appreciate")) return "A";
+  return null;
+}
+
+// Categories with hints, suggestion pools, and implementation-intention seeds
+const CATEGORIES = [
+  {
+    id: "productivity",
+    label: "Productivity / Documentation",
+    hints: ["note","documentation","chart","admin time","backlog","throughput"],
+    suggest: [
+      "When could a 10‑minute note sprint fit reliably?",
+      "What template tweak would reduce clicks the most?",
+      "If you piloted 2 admin blocks, how would you know it helped?"
+    ],
+    impl: { trigger: "last patient leaves", action: "start note immediately for 10 min", barrier: "walk‑ins", coping: "front desk protects 10 min" }
+  },
+  {
+    id: "worklife",
+    label: "Work–Life Balance / Burnout",
+    hints: ["burnout","tired","after hours","late","overwhelm","work‑life"],
+    suggest: [
+      "What boundary would move your week up by 1 point?",
+      "Who could cover as a micro‑backup so you can leave on time?",
+      "What’s one task to say no to or delegate this week?"
+    ],
+    impl: { trigger: "it’s 4:45p and last visit ends", action: "set 15‑min wrap block and leave on time", barrier: "late add‑ons", coping: "RN triage holds add‑ons" }
+  },
+  {
+    id: "communication",
+    label: "Communication / Feedback",
+    hints: ["conflict","tone","feedback","email","handoff","respect"],
+    suggest: [
+      "What would a values‑aligned version of that message sound like?",
+      "How might you check understanding before problem‑solving?",
+      "What’s a reflection you could try before your next question?"
+    ],
+    impl: { trigger: "giving feedback to a peer", action: "lead with reflection, then a single ask", barrier: "defensiveness", coping: "use DESC + ask consent first" }
+  },
+  {
+    id: "growth",
+    label: "Mentorship / Growth",
+    hints: ["mentee","resident","learn","career","goal","development"],
+    suggest: [
+      "Which strength do you want to use more in this project?",
+      "What small challenge would stretch you without overload?",
+      "What outcome would tell us the mentoring is working?"
+    ],
+    impl: { trigger: "weekly 1:1 starts", action: "open with mentee agenda + one strength spotlight", barrier: "time pressure", coping: "timebox to 20 min with timer" }
+  }
+];
+
+function detectCategories(text){
+  const lower = text.toLowerCase();
+  return CATEGORIES.filter(c => c.hints.some(h => lower.includes(h))).map(c => c.id);
+}
+
+export default function MILeadershipAI(){
+  const [darkMode, setDarkMode] = useLocalStorage("mi.dark", false);
+  useEffect(()=>{ document.documentElement.classList.toggle("mi-dark", !!darkMode); },[darkMode]);
+
+  const [utterance, setUtterance] = useState("");
+  const [transcript, setTranscript] = useLocalStorage("mi.transcript", []);
+  const [importance, setImportance] = useLocalStorage("mi.importance", 5);
+  const [confidence, setConfidence] = useLocalStorage("mi.confidence", 5);
+  const [readiness, setReadiness] = useLocalStorage("mi.readiness", 5);
+  const [agenda, setAgenda] = useLocalStorage("mi.agenda", { leader:"Timely notes", staff:"Work-life balance", shared:["Pilot 2 admin blocks"] });
+  const [impl, setImpl] = useLocalStorage("mi.impl", [ { trigger:"cancel", action:"finish note", barrier:"walk-in", coping:"front desk buffer" } ]);
+  const [perma, setPerma] = useLocalStorage("mi.perma", { P:"", E:"", R:"", M:"", A:"" });
+  const [cats, setCats] = useLocalStorage("mi.cats", []);
+  const [catCounts, setCatCounts] = useLocalStorage("mi.catCounts", {});
+
+  function addLine(speaker, text){
+    if(!text.trim()) return;
+    const talk=classifyTalk(text);
+    const oars=detectOARS(text);
+    const autoCats = detectCategories(text);
+    setTranscript(t=>[...t,{ts:Date.now(),speaker,text,talk,oars,categories:autoCats}]);
+    if (autoCats.length){
+      setCatCounts(prev => ({...prev, ...Object.fromEntries(autoCats.map(id => [id, (prev?.[id]||0)+1]))}));
+    }
+    setUtterance("");
+  }
+  function clearUtterance(){ setUtterance(""); }
+  function resetAll(){
+    setTranscript([]);
+    setUtterance("");
+    setAgenda({leader:"",staff:"",shared:[]});
+    setImpl([]);
+    setPerma({P:"",E:"",R:"",M:"",A:""});
+    setImportance(5);
+    setConfidence(5);
+    setReadiness(5);
+    setCats([]);
+  }
+  function suggestNext(){
+    // 1) If user typed something already, convert it to a reflection
+    if (utterance.trim()){
+      const text = utterance.trim().replace(/[.?!]+$/,'');
+      setUtterance(`It sounds like ${text}.`);
+      return;
+    }
+    // 2) Look at last line in transcript
+    const last = transcript[transcript.length-1];
+    if (last){
+      if (last.talk?.type === 'sustain'){
+        const opts = [
+          "On the one hand you value quality; on the other hand time is tight.",
+          "You see reasons to wait, and you also don’t want notes piling up.",
+          "What would make a tiny two‑week test worth it?"
+        ];
+        setUtterance(sampleFrom(opts)); return;
+      }
+      if (last.talk?.type === 'change'){
+        const opts = [
+          "What’s one small step this week to move that forward?",
+          "On a 0–10, how confident are you to try that? What would move it up one point?",
+          "When could you try a 10‑minute note sprint right after visits?"
+        ];
+        setUtterance(sampleFrom(opts)); return;
+      }
+      if (isQuestion(last.text)){ setUtterance("You’re weighing the trade‑offs and want a sustainable approach."); return; }
+    }
+    // 3) Category-driven suggestions (selected cats, else last auto-tags)
+    const activeCats = cats.length ? cats : (last?.categories || []);
+    if (activeCats.length){
+      const pool = activeCats.flatMap(id => (CATEGORIES.find(c=>c.id===id)?.suggest||[]));
+      if (pool.length){ setUtterance(sampleFrom(pool)); return; }
+    }
+    // 4) PERMA-driven suggestions
+    const permaPrompts = [];
+    if (perma?.P) permaPrompts.push("What could bring a bit more of that joy into next week’s workflow?");
+    if (perma?.E) permaPrompts.push("How might you use that strength to make notes easier?");
+    if (perma?.R) permaPrompts.push("Who could support you as an accountability partner?");
+    if (perma?.M) permaPrompts.push("How does this step connect to the impact you care about?");
+    if (perma?.A) permaPrompts.push("What helped you achieve that—and how can we reuse it here?");
+    const generic = [
+      "What matters most about this?",
+      "What’s a small step you’d try first?",
+      "If things went 1 point better next week, what would be different?",
+      "I appreciate the effort you’ve already made here."
+    ];
+    setUtterance(sampleFrom(permaPrompts.length? permaPrompts : generic));
+  }
+  function updateImpl(i,next){ const copy=[...impl]; copy[i]=next; setImpl(copy); }
+
+  return (
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <style>{`
+        :root { --belmont-primary:${BELMONT_COLORS.primary}; --belmont-secondary:${BELMONT_COLORS.secondary}; --belmont-accent:${BELMONT_COLORS.accent}; --bg:#f8fafc; --card:#ffffff; --text:#0f172a; --muted:#64748b; }
+        .mi-dark :root, .mi-dark { --bg:#0b1220; --card:#1e293b; --text:#f1f5f9; --muted:#cbd5e1; }
+        body { background-color:var(--bg); color:var(--text); }
+        .belmont-header { background-color: var(--belmont-primary); color:white; }
+        .card-surface { background-color: var(--card); color:var(--text); }
+        .text-muted { color: var(--muted); }
+      `}</style>
+
+      <header className="sticky top-0 z-10 belmont-header">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">
+          <h1 className="text-xl font-semibold">MILeadershipAI</h1>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" className="text-white border-white" onClick={()=> setDarkMode(!darkMode)}>{darkMode? (<><Sun className="w-4 h-4 mr-2"/>Light</>):(<><Moon className="w-4 h-4 mr-2"/>Dark</>)}</Button>
+            <Button variant="outline" className="text-white border-white" onClick={resetAll}><RotateCw className="w-4 h-4 mr-2"/>Reset All</Button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-6 grid md:grid-cols-3 gap-4">
+        <div className="md:col-span-2 space-y-4">
+          {/* Conversation Coach */}
+          <Card className="card-surface">
+            <CardHeader>
+              <div className="flex items-center justify-between w-full">
+                <CardTitle className="flex items-center gap-2"><MessageSquare className="w-5 h-5"/>Conversation Coach</CardTitle>
+                <div className="text-xs text-muted">Suggest uses last line, Categories, and PERMA</div>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <Textarea placeholder="Type the next thing you will say…" value={utterance} onChange={(e)=> setUtterance(e.target.value)} />
+              <div className="flex gap-2 mt-2 flex-wrap">
+                <Button onClick={()=> addLine("Leader", utterance)}><Sparkles className="w-4 h-4 mr-2"/>Add</Button>
+                <Button variant="outline" onClick={clearUtterance}>Clear</Button>
+                <Button variant="outline" onClick={suggestNext}>Suggest</Button>
+              </div>
+              <div className="mt-6 max-h-64 overflow-auto rounded border bg-white">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-100 sticky top-0"><tr><th className="p-2 text-left">Who</th><th className="p-2 text-left">Utterance</th><th className="p-2 text-left">Talk</th><th className="p-2 text-left">OARS</th><th className="p-2 text-left">Tags</th></tr></thead>
+                  <tbody>
+                    {transcript.map((line,i)=>(
+                      <tr key={i} className="border-t">
+                        <td className="p-2 text-slate-600">{line.speaker}</td>
+                        <td className="p-2">{line.text}</td>
+                        <td className="p-2">{line.talk?.type}</td>
+                        <td className="p-2">{line.oars||"—"}</td>
+                        <td className="p-2">{(line.categories||[]).map(id=> <span key={id} className="inline-block text-xs px-2 py-0.5 mr-1 rounded bg-slate-100 border">{CATEGORIES.find(c=>c.id===id)?.label.split("/")[0]}</span>)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Topics & Categories */}
+          <Card className="card-surface">
+            <CardHeader><CardTitle className="flex items-center gap-2"><BookOpen className="w-5 h-5"/>Topics & Categories</CardTitle></CardHeader>
+            <CardContent>
+              <div className="grid md:grid-cols-2 gap-2 mb-3">
+                {CATEGORIES.map(cat => (
+                  <label key={cat.id} className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={cats.includes(cat.id)} onChange={(e)=>{
+                      setCats(prev => e.target.checked ? [...new Set([...prev, cat.id])] : prev.filter(x=> x!==cat.id));
+                    }}/>
+                    <span>{cat.label}</span>
+                  </label>
+                ))}
+              </div>
+              <div className="text-xs text-muted">Selected categories influence Suggestions and seed Action Plans.</div>
+            </CardContent>
+          </Card>
+
+          {/* Triple Ruler */}
+          <Card className="card-surface">
+            <CardHeader><CardTitle className="flex items-center gap-2"><BarChart2 className="w-5 h-5"/>Triple Ruler</CardTitle></CardHeader>
+            <CardContent className="space-y-3">
+              <ScaleControl label="Importance" value={importance} onChange={setImportance}/>
+              <ScaleControl label="Confidence" value={confidence} onChange={setConfidence}/>
+              <ScaleControl label="Readiness" value={readiness} onChange={setReadiness}/>
+            </CardContent>
+          </Card>
+
+          {/* Agenda Mapping */}
+          <Card className="card-surface">
+            <CardHeader><CardTitle className="flex items-center gap-2"><Target className="w-5 h-5"/>Agenda Mapping</CardTitle></CardHeader>
+            <CardContent>
+              <label className="text-xs text-muted">Leader focus</label>
+              <Input value={agenda.leader} onChange={(e)=> setAgenda({...agenda, leader:e.target.value})} />
+              <label className="text-xs text-muted">Staff focus</label>
+              <Input value={agenda.staff} onChange={(e)=> setAgenda({...agenda, staff:e.target.value})} />
+              <label className="text-xs text-muted">Shared steps</label>
+              {agenda.shared.map((s,i)=>(<Input key={i} value={s} onChange={(e)=>{ const copy=[...agenda.shared]; copy[i]=e.target.value; setAgenda({...agenda, shared:copy}); }} />))}
+              <Button variant="outline" size="sm" onClick={()=> setAgenda({...agenda, shared:[...agenda.shared, ""]})}>+ Add</Button>
+            </CardContent>
+          </Card>
+
+          {/* Action Plan */}
+          <Card className="card-surface">
+            <CardHeader><CardTitle className="flex items-center gap-2"><FileText className="w-5 h-5"/>Action Plan</CardTitle></CardHeader>
+            <CardContent>
+              {impl.map((x,i)=>(
+                <div key={i} className="grid grid-cols-2 gap-2 mb-2">
+                  <Input value={x.trigger} onChange={(e)=> updateImpl(i,{...x,trigger:e.target.value})} placeholder="If…"/>
+                  <Input value={x.action} onChange={(e)=> updateImpl(i,{...x,action:e.target.value})} placeholder="Then…"/>
+                  <Input value={x.barrier} onChange={(e)=> updateImpl(i,{...x,barrier:e.target.value})} placeholder="Barrier"/>
+                  <Input value={x.coping} onChange={(e)=> updateImpl(i,{...x,coping:e.target.value})} placeholder="Coping"/>
+                </div>
+              ))}
+              <Button variant="outline" size="sm" onClick={()=> {
+                if (cats.length){
+                  const seed = CATEGORIES.find(c=> c.id===cats[0])?.impl;
+                  setImpl([...impl, seed ? {...seed} : {trigger:"",action:"",barrier:"",coping:""}]);
+                } else {
+                  setImpl([...impl,{trigger:"",action:"",barrier:"",coping:""}]);
+                }
+              }}>+ Add Plan</Button>
+            </CardContent>
+          </Card>
+
+          {/* PERMA Strengths */}
+          <Card className="card-surface">
+            <CardHeader><CardTitle className="flex items-center gap-2"><Lightbulb className="w-5 h-5"/>PERMA Strengths</CardTitle></CardHeader>
+            <CardContent className="space-y-2">
+              <label className="text-xs text-muted">Positive Emotion</label>
+              <Input value={perma.P} onChange={(e)=> setPerma({...perma,P:e.target.value})} placeholder="What brings joy or gratitude?"/>
+              <label className="text-xs text-muted">Engagement</label>
+              <Input value={perma.E} onChange={(e)=> setPerma({...perma,E:e.target.value})} placeholder="When do you feel absorbed in work?"/>
+              <label className="text-xs text-muted">Relationships</label>
+              <Input value={perma.R} onChange={(e)=> setPerma({...perma,R:e.target.value})} placeholder="What connections support you?"/>
+              <label className="text-xs text-muted">Meaning</label>
+              <Input value={perma.M} onChange={(e)=> setPerma({...perma,M:e.target.value})} placeholder="What gives your work purpose?"/>
+              <label className="text-xs text-muted">Accomplishment</label>
+              <Input value={perma.A} onChange={(e)=> setPerma({...perma,A:e.target.value})} placeholder="What recent success are you proud of?"/>
+            </CardContent>
+          </Card>
+        </div>
+
+        <div className="md:col-span-1">
+          <Card className="card-surface">
+            <CardHeader><CardTitle className="flex items-center gap-2"><BookOpen className="w-5 h-5"/>Quick Tips</CardTitle></CardHeader>
+            <CardContent className="space-y-2 text-sm">
+              <div className="text-muted">• Ask open questions before advice.</div>
+              <div className="text-muted">• Use reflections to balance questions.</div>
+              <div className="text-muted">• Convert insights into if–then plans.</div>
+              <div className="text-muted">• Explore PERMA strengths to boost motivation.</div>
+            </CardContent>
+          </Card>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function ScaleControl({label,value,onChange}){
+  return (
+    <div>
+      <div className="flex items-center justify-between text-sm"><span>{label}: {value}</span><span className="text-xs text-muted">0-10</span></div>
+      <Slider defaultValue={[value]} max={10} step={1} onValueChange={(v)=> onChange(v[0])}/>
+    </div>
+  );
+}
